@@ -104,8 +104,9 @@ def main():
         print(f"Resuming: {len(done)} (pretrain, budget, mode) combos already done -- {sorted(done)}")
     for pretrain in pretrains:
         print(f"\n=== backbone: {pretrain} ===")
-        backbone, feature_dim, mean, std = build_backbone(pretrain, args.benthicnet_ckpt)
-        backbone = backbone.to(device)
+        # Only used to get feature_dim/mean/std once; the actual backbone
+        # weights are (re)loaded fresh per budget below -- see note there.
+        _, feature_dim, mean, std = build_backbone(pretrain, args.benthicnet_ckpt)
         transform = make_transform(mean, std)
 
         val_loader = DataLoader(
@@ -129,6 +130,13 @@ def main():
                 batch_size=min(args.batch_size, len(train_sub)), shuffle=True, num_workers=args.num_workers,
             )
 
+            # Fresh backbone weights for every budget. Reusing one backbone
+            # object across budgets is safe for frozen probing, but when
+            # --fine-tune is set its weights get updated in-place, so
+            # reusing it would silently carry fine-tuned weights from one
+            # budget's run into the next budget's "fresh" run.
+            backbone, _, _, _ = build_backbone(pretrain, args.benthicnet_ckpt)
+            backbone = backbone.to(device)
             model = LinearProbe(backbone, feature_dim, len(classes), freeze_backbone=not args.fine_tune).to(device)
             init_head_lr = args.base_lr if args.lr_schedule == "warmup-cosine" else args.lr
             init_backbone_lr = (args.peak_lr * args.finetune_lr_scale) if args.lr_schedule == "warmup-cosine" else args.backbone_lr
