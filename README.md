@@ -195,14 +195,28 @@ gap as a side effect rather than revealing a more accurate one.
 
 Ran `--fine-tune` (unfreeze the backbone) at low budgets + full, using the
 paper's warmup-cosine recipe (fine-tune stage: flat LR = peak_lr * 0.1,
-per the paper's "one tenth the learning rate used for the linear probe"),
-on the same rented RTX 3090:
+per the paper's "one tenth the learning rate used for the linear probe").
+
+**Correctness note:** the first version of this sweep had a real bug --
+`sweep.py` built the backbone once per pretrain type and reused the same
+object across budgets. Harmless for frozen probing, but under
+`--fine-tune` the backbone's weights update in place, so each budget's
+"fresh" run was silently continuing from the *previous* budget's
+fine-tuned weights instead of the original pretrained checkpoint (budget
+order was 5 -> 10 -> full, so budget=10 and full were contaminated;
+budget=5 was clean as the first one touched). Fixed by rebuilding the
+backbone fresh for every budget. The numbers below are post-fix.
 
 | Budget/class | ImageNet (fine-tuned) | BenthicNet (fine-tuned) | BenthicNet advantage |
 |---|---|---|---|
-| 5    | 0.082 | 0.444 | ~5.4x |
-| 10   | 0.205 | 0.604 | ~2.9x |
-| full | 0.738 | 0.819 | ~1.11x |
+| 5    | 0.118 | 0.445 | ~3.8x |
+| 10   | 0.233 | 0.569 | ~2.4x |
+| full | 0.727 | 0.840 | ~1.16x |
+
+(For reference, the pre-fix/contaminated numbers were close but not
+identical: 0.082/0.444, 0.205/0.604, 0.738/0.819 -- reassuring in that the
+bug didn't flip the headline pattern, but see below for where it *did*
+change a real conclusion.)
 
 **BenthicNet wins at every budget under fine-tuning, with the advantage
 shrinking cleanly as the budget grows** -- the opposite of every
@@ -214,55 +228,73 @@ fine-tune (backbone unfrozen from the start, head randomly initialized),
 not the paper's two-stage recipe (probe first, then unfreeze). Jointly
 training a from-scratch head and the full backbone on just 125-250 images
 can be unstable -- plausibly why ImageNet's fine-tuned score at budget=5
-(0.082) is even lower than its own frozen-probe score at the same budget
+(0.118) is even lower than its own frozen-probe score at the same budget
 (0.542). BenthicNet tolerates this better, which may itself reflect its
 SSL pretraining having seen a more diverse range of benthic imagery. Not
 independently verified; a two-stage fine-tune would be a cleaner test of
 this specific caveat.
 
-**But does this mean BenthicNet is the better choice overall? No --
-compare fine-tuned BenthicNet to *probed* ImageNet, not fine-tuned
-ImageNet:**
+**But does this mean BenthicNet is the better choice overall? Compare
+fine-tuned BenthicNet to *probed* ImageNet, not fine-tuned ImageNet:**
 
 | Budget/class | ImageNet (frozen probe, best) | BenthicNet (fine-tuned, best) | Winner |
 |---|---|---|---|
-| 5    | 0.542 | 0.444 | ImageNet, by 0.098 |
-| 10   | 0.630 | 0.604 | ImageNet, by 0.026 |
-| full | 0.827 | 0.819 | ImageNet, by 0.008 (~tied) |
+| 5    | 0.542 | 0.445 | ImageNet, by 0.097 |
+| 10   | 0.630 | 0.569 | ImageNet, by 0.061 |
+| **full** | 0.827 | **0.840** | **BenthicNet, by 0.013** |
 
-**ImageNet's cheap frozen probe still wins outright at every budget**,
-even against BenthicNet's far more expensive fine-tuned result. The
-honest summary of the fine-tuning experiment isn't "BenthicNet wins" --
-it's "*if* you're going to fine-tune, BenthicNet is the better backbone
-to fine-tune, but fine-tuning anything doesn't beat just doing a cheap
-ImageNet probe in the first place."
+This is the one place the leakage bug actually mattered: the earlier
+(contaminated) full-budget comparison had ImageNet narrowly ahead (0.827
+vs 0.819). Corrected, **BenthicNet's fine-tuned result now genuinely edges
+past ImageNet's frozen probe at full budget** -- small, but real. At low
+budgets, ImageNet's cheap probe still wins outright.
+
+So the honest summary isn't a clean "X wins" either way -- it's budget-
+dependent: **at low label counts, a cheap ImageNet probe beats fine-tuning
+anything; at our full budget (~2,164 images), fine-tuned BenthicNet is the
+single best result found in this whole project, by a small margin.**
 
 ### Would more data (e.g. the full Kelp Quest/Zooniverse dataset) help BenthicNet?
 
-Likely not -- if anything, probably the opposite. BenthicNet's relative
-advantage shrinks monotonically as the budget grows in every comparison
-above (5.4x -> 2.9x -> 1.11x under fine-tuning). The paper's own two
-benchmark datasets show the same pattern: roughly tied on their large
-(43K-image) dataset, BenthicNet winning decisively on their small
-(2.7K-image) one. Seattle Aquarium's Kelp Quest/Zooniverse pipeline has
-accumulated ~50K+ verified classifications -- more than 10x our current
-training set. Scaling up to that would likely push this comparison
-further toward the "large dataset" regime, where the paper's own results
-(and ours) suggest ImageNet's position holds or improves, not BenthicNet's.
-(Caveat: this assumes the larger set is "more of the same" rather than a
-meaningfully different/harder task.)
+*(Revised -- the original version of this section, written before the
+leakage-bug fix, argued the opposite and was wrong. Leaving the correction
+visible rather than quietly editing it away.)*
+
+Earlier reasoning here concluded "likely not," based on BenthicNet's
+fine-tuned-vs-fine-tuned advantage over ImageNet shrinking monotonically
+as budget grows (3.8x -> 2.4x -> 1.16x). That part is still true. But it's
+the wrong comparison for this question -- the one that matters is
+fine-tuned BenthicNet vs. *probed* ImageNet (the realistic baseline), and
+that gap behaves differently: ImageNet's probe lead over BenthicNet's
+fine-tune shrinks from 0.097 (budget=5) to 0.061 (budget=10) to a
+*negative* 0.013 at full budget -- i.e. it crosses over. More of our own
+data moved the practically-relevant comparison *toward* BenthicNet, not
+away from it, directly contradicting the earlier prediction.
+
+Given that, scaling up to Kelp Quest's ~50K+ verified classifications
+could plausibly push this further in BenthicNet's favor -- but this is
+extrapolating a 3-point trend (125 / 250 / 2,164 images) more than 20x
+past its largest observed value, onto a dataset that's probably not just
+"more of the same" (different sites/dives, possibly different class
+balance). Treat this as a genuinely open question rather than a
+confident prediction in either direction -- which is itself the main
+lesson: the earlier confident-sounding prediction turned out to be wrong
+once a real bug was fixed, so a second confident prediction built on even
+less data than that one had isn't warranted either.
 
 ### Overall conclusion
 
 Across every configuration tested -- frozen probe, fine-tuned, five label
-budgets, four LR schedules -- **ImageNet-pretrained features are either
-the best choice outright, or close enough that BenthicNet's
-domain-specific SSL pretraining doesn't clearly earn its extra cost on
-this dataset.** BenthicNet's pretraining does show a real, measurable
-benefit in one specific, narrower sense: *given that you're fine-tuning*,
-it's a better starting point than ImageNet, especially at low label
-counts. But that's a different and much narrower claim than "BenthicNet
-pretraining helps this task" -- and for Seattle Aquarium's actual
-pipeline, which uses a cheap ImageNet-pretrained backbone via
-CoralNet-Toolbox, this project found no evidence that switching to
-BenthicNet would improve results enough to justify the switch.
+budgets, four LR schedules -- the result is **budget-dependent, not a
+clean win for either backbone.** At low label counts (5-10/class),
+ImageNet's cheap frozen probe beats everything, including fine-tuned
+BenthicNet. At our full budget (~2,164 images), fine-tuned BenthicNet
+edges out ImageNet's best probe by a small but real margin -- the single
+best result in this project. For Seattle Aquarium's actual pipeline
+(ImageNet-pretrained backbone via CoralNet-Toolbox, presumably more data
+than our full budget here), the practical read is: the current approach
+is reasonable and not obviously wrong, but there's a real, if modest,
+case that fine-tuning a BenthicNet backbone could do slightly better --
+a case that only became visible after fixing a real bug in this
+project's own methodology, which is itself worth remembering next time a
+result looks clean on the first pass.
